@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
 import test from "node:test";
 import type {
   ExtensionAPI,
-  ExtensionCommandContext,
   ExtensionContext,
   MarkdownTransformContext,
 } from "@earendil-works/pi-coding-agent";
@@ -15,13 +11,7 @@ import { PreviewCache } from "../src/preview.ts";
 
 type Transformer = Parameters<ExtensionAPI["registerMarkdownTransformer"]>[0];
 type TransformerOptions = Parameters<ExtensionAPI["registerMarkdownTransformer"]>[1];
-type CommandOptions = Parameters<ExtensionAPI["registerCommand"]>[1];
 type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown;
-
-interface NotifyCall {
-  message: string;
-  type: string | undefined;
-}
 
 interface WidgetRegistration {
   key: string;
@@ -33,12 +23,6 @@ interface WidgetRegistration {
 
 interface FakeTui extends TUI {
   state: { invalidate: number; requestRender: number };
-}
-
-function createTempSettings(t: test.TestContext): { dir: string; settingsFile: string } {
-  const dir = mkdtempSync(join(tmpdir(), "pi-collapse-thinking-ext-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return { dir, settingsFile: join(dir, "pi-collapse-thinking", "settings.json") };
 }
 
 function createFakeTui(): FakeTui {
@@ -64,8 +48,8 @@ const LONG_TRACE = Array.from({ length: 20 }, (_, index) => `thought ${index + 1
 function createHarness() {
   const transformers: Array<{ transformer: Transformer; options: TransformerOptions }> = [];
   const handlers = new Map<string, EventHandler[]>();
-  const commands = new Map<string, CommandOptions>();
   const apiCalls = {
+    registerCommand: 0,
     registerShortcut: 0,
     registerTool: 0,
     registerMessageRenderer: 0,
@@ -82,6 +66,7 @@ function createHarness() {
     registerPendingNamespace: 0,
   };
   const uiCalls = {
+    notify: 0,
     setHiddenThinkingLabel: 0,
     setTheme: 0,
     setEditorComponent: 0,
@@ -89,12 +74,25 @@ function createHarness() {
     setFooter: 0,
     setHeader: 0,
     setStatus: 0,
+    setToolsExpanded: 0,
   };
-  const notifications: NotifyCall[] = [];
   const widgetRegistrations: WidgetRegistration[] = [];
   const widgets = new Map<string, WidgetRegistration>();
-  const settings: Record<string, unknown> = { hideThinkingBlock: false };
   let settingsReads = 0;
+  let hiddenThinkingBlockReads = 0;
+  let hiddenThinkingBlock = false;
+  const settings: Record<string, unknown> = {};
+  Object.defineProperty(settings, "hideThinkingBlock", {
+    enumerable: true,
+    configurable: true,
+    get() {
+      hiddenThinkingBlockReads += 1;
+      return hiddenThinkingBlock;
+    },
+    set(value: unknown) {
+      hiddenThinkingBlock = value === true;
+    },
+  });
   let expanded = false;
 
   const theme = {
@@ -105,23 +103,25 @@ function createHarness() {
 
   const ui = {
     theme,
-    notify(message: string, type?: string) {
-      notifications.push({ message, type });
+    notify() {
+      uiCalls.notify += 1;
     },
     getToolsExpanded: () => expanded,
     setToolsExpanded(value: boolean) {
+      uiCalls.setToolsExpanded += 1;
       expanded = value;
     },
     setWidget(key: string, content: unknown, options?: unknown) {
-      if (typeof content !== "function") return;
       const existing = widgets.get(key);
       if (existing) {
         existing.instance.dispose?.();
         widgets.delete(key);
       }
+      if (typeof content !== "function") return;
       const tui = createFakeTui();
       const factory = content as WidgetRegistration["factory"];
-      const instance = factory(tui, theme);
+      // Pi's InteractiveMode.setExtensionWidget invokes the factory synchronously.
+      const instance = factory(tui, theme as never);
       const registration: WidgetRegistration = { key, factory, options, tui, instance };
       widgetRegistrations.push(registration);
       widgets.set(key, registration);
@@ -166,8 +166,8 @@ function createHarness() {
     registerMarkdownTransformer(transformer: Transformer, options?: TransformerOptions) {
       transformers.push({ transformer, options });
     },
-    registerCommand(name: string, options: CommandOptions) {
-      commands.set(name, options);
+    registerCommand() {
+      apiCalls.registerCommand += 1;
     },
     registerShortcut() {
       apiCalls.registerShortcut += 1;
@@ -218,30 +218,32 @@ function createHarness() {
     },
   };
 
-  function makeCtx(mode: ExtensionContext["mode"] = "tui"): ExtensionCommandContext {
+  function makeCtx(mode: ExtensionContext["mode"] = "tui"): ExtensionContext {
     return {
       mode,
       hasUI: mode === "tui" || mode === "rpc",
       cwd: "/unused",
       ui,
-      getContextUsage: () => undefined,
-      isIdle: () => true,
-    } as unknown as ExtensionCommandContext;
+    } as unknown as ExtensionContext;
   }
 
   const harness = {
     pi: pi as unknown as ExtensionAPI,
     transformers,
     handlers,
-    commands,
     apiCalls,
     uiCalls,
-    notifications,
     widgetRegistrations,
     settings,
     theme,
     get settingsReads() {
       return settingsReads;
+    },
+    get hiddenThinkingBlockReads() {
+      return hiddenThinkingBlockReads;
+    },
+    setHiddenThinkingBlock(value: boolean) {
+      hiddenThinkingBlock = value;
     },
     setExpanded(value: boolean) {
       expanded = value;
@@ -265,18 +267,13 @@ function createHarness() {
       };
       return transformers[0]!.transformer(markdown, context);
     },
-    async runCommand(args: string, ctx: ExtensionCommandContext = makeCtx("tui")): Promise<void> {
-      const command = commands.get("collapse-thinking");
-      assert.ok(command);
-      await command.handler(args, ctx);
-    },
     lastWidget(): WidgetRegistration {
       const registration = widgetRegistrations.at(-1);
       assert.ok(registration);
       return registration;
     },
     instantiateWidget(registration: WidgetRegistration, tui: TUI) {
-      return registration.factory(tui, theme);
+      return registration.factory(tui, theme as never);
     },
   };
 
@@ -290,10 +287,9 @@ async function flushMicrotasks(): Promise<void> {
 
 function activate(
   harness: ReturnType<typeof createHarness>,
-  settingsFile: string,
   options: { previewCache?: PreviewCache } = {},
 ): void {
-  activateWithOptions(harness.pi, { settingsPath: settingsFile, ...options });
+  activateWithOptions(harness.pi, options);
 }
 
 function assertNoForbiddenCalls(harness: ReturnType<typeof createHarness>): void {
@@ -303,52 +299,68 @@ function assertNoForbiddenCalls(harness: ReturnType<typeof createHarness>): void
   for (const [name, count] of Object.entries(harness.uiCalls)) {
     assert.equal(count, 0, `unexpected UI call: ${name}`);
   }
+  assert.equal(harness.settingsReads, 0, "unexpected pi.getSettings read");
+  assert.equal(harness.hiddenThinkingBlockReads, 0, "hideThinkingBlock must never be read");
 }
 
-test("activation registers exactly one thinking transformer and no forbidden hooks", (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("activation registers only the thinking transformer and lifecycle events with no forbidden APIs", () => {
   const harness = createHarness();
-  activate(harness, settingsFile);
+  activate(harness);
 
   assert.equal(harness.transformers.length, 1);
   assert.deepEqual(harness.transformers[0]!.options, { messageTypes: ["assistant-thinking"] });
   assert.deepEqual([...harness.handlers.keys()].sort(), ["agent_end", "session_start", "turn_end"]);
-  assert.deepEqual([...harness.commands.keys()], ["collapse-thinking"]);
-  assert.ok(harness.commands.get("collapse-thinking")!.description);
+  assert.equal(harness.handlers.get("session_start")!.length, 1);
+  assert.equal(harness.handlers.get("turn_end")!.length, 1);
+  assert.equal(harness.handlers.get("agent_end")!.length, 1);
+  assert.equal(harness.apiCalls.registerCommand, 0, "must not register the removed slash command");
 
   assertNoForbiddenCalls(harness);
-  assert.equal(existsSync(settingsFile), false, "activation must not create the settings file");
 });
 
-test("transformer collapses collapsed thinking, passes through expanded and disabled, and guards message type", async (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("transformer follows live expansion state, returns expanded input unchanged, and guards message types", async () => {
   const harness = createHarness();
-  activate(harness, settingsFile);
+  activate(harness);
   await harness.emit("session_start", harness.makeCtx("print"));
 
+  harness.setExpanded(false);
   const collapsed = harness.transform(LONG_TRACE);
   assert.notEqual(collapsed, LONG_TRACE);
-  assert.match(collapsed, /… 15 earlier, ctrl\+o/);
-  assert.ok(collapsed.endsWith("ctrl+o</dim>") || collapsed.endsWith("ctrl+o"));
+  assert.ok(collapsed.startsWith("thought 1\nthought 2\nthought 3\nthought 4\nthought 5\n\n"));
+  assert.ok(collapsed.endsWith("<dim>… 15 more, ctrl+o</dim>"));
 
   assert.equal(harness.transform(LONG_TRACE, { messageType: "assistant" }), LONG_TRACE);
+  assert.equal(harness.transform(LONG_TRACE, { messageType: "user" }), LONG_TRACE);
+  assert.equal(harness.transform(LONG_TRACE, { messageType: "custom" }), LONG_TRACE);
 
   harness.setExpanded(true);
   assert.equal(harness.transform(LONG_TRACE), LONG_TRACE);
 
   harness.setExpanded(false);
-  await harness.runCommand("off", harness.makeCtx("print"));
-  assert.equal(harness.transform(LONG_TRACE), LONG_TRACE);
-
+  assert.match(harness.transform(LONG_TRACE), /… 15 more, ctrl\+o/);
   assert.equal(harness.transform("short trace"), "short trace");
+  assert.equal(harness.transform("   \n\t "), "   \n\t ");
+
+  assertNoForbiddenCalls(harness);
 });
 
-test("session_start registers the zero-height below-editor widget, forces a refresh, and renders no rows", async (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("TUI session_start clears the preview cache, registers the below-editor widget synchronously, and forces one refresh", async () => {
   const harness = createHarness();
-  activate(harness, settingsFile);
-  const ctx = harness.makeCtx("tui");
-  await harness.emit("session_start", ctx);
+  const cache = new PreviewCache();
+  activate(harness, { previewCache: cache });
+
+  // Populate the injected cache before session start, including a hit.
+  harness.transform(LONG_TRACE);
+  harness.transform(LONG_TRACE);
+  assert.equal(cache.stats().size, 1);
+  assert.equal(cache.stats().hits, 1);
+  assert.equal(cache.stats().misses, 1);
+
+  await harness.emit("session_start", harness.makeCtx("tui"));
+
+  assert.equal(cache.stats().size, 0, "session_start must clear preview cache entries");
+  assert.equal(cache.stats().hits, 0, "session_start must reset cache hits");
+  assert.equal(cache.stats().misses, 0, "session_start must reset cache misses");
 
   assert.equal(harness.widgetRegistrations.length, 1);
   const registration = harness.lastWidget();
@@ -357,31 +369,37 @@ test("session_start registers the zero-height below-editor widget, forces a refr
 
   const tui = registration.tui;
   const widget = registration.instance;
-  assert.equal(tui.state.invalidate, 1, "session_start must invalidate existing markdown caches");
+  assert.equal(tui.state.invalidate, 1, "session_start must invalidate stale markdown caches");
   assert.equal(tui.state.requestRender, 1);
 
   assert.deepEqual(widget.render(100), []);
   widget.invalidate();
   assert.equal(tui.state.invalidate, 1);
   assert.equal(tui.state.requestRender, 1);
+
+  // A render after session_start refreshes the cache normally.
+  const rendered = harness.transform(LONG_TRACE);
+  assert.ok(rendered.endsWith("<dim>… 15 more, ctrl+o</dim>"));
+  assert.equal(cache.stats().size, 1);
+
+  assertNoForbiddenCalls(harness);
 });
 
-test("widget render watcher schedules one refresh microtask on expansion change and does not loop", async (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("widget render schedules one microtask refresh on expansion change and does not loop", async () => {
   const harness = createHarness();
-  activate(harness, settingsFile);
+  activate(harness);
   await harness.emit("session_start", harness.makeCtx("tui"));
   const registration = harness.lastWidget();
   const tui = registration.tui;
   const widget = registration.instance;
   resetTuiCalls(tui);
 
-  widget.render(80);
+  assert.deepEqual(widget.render(80), []);
   assert.equal(tui.state.invalidate, 0);
   assert.equal(tui.state.requestRender, 0);
 
   harness.setExpanded(true);
-  widget.render(80);
+  assert.deepEqual(widget.render(80), []);
   widget.render(80);
   assert.equal(tui.state.invalidate, 0, "invalidation must not run synchronously in render");
   assert.equal(tui.state.requestRender, 0);
@@ -404,12 +422,14 @@ test("widget render watcher schedules one refresh microtask on expansion change 
   widget.render(80);
   await flushMicrotasks();
   assert.equal(tui.state.invalidate, 2);
+  assert.equal(tui.state.requestRender, 2);
+
+  assertNoForbiddenCalls(harness);
 });
 
-test("turn_end and agent_end re-check expansion without a widget render", async (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("turn_end and agent_end re-check expansion without a widget render", async () => {
   const harness = createHarness();
-  activate(harness, settingsFile);
+  activate(harness);
   const ctx = harness.makeCtx("tui");
   await harness.emit("session_start", ctx);
   const tui = harness.lastWidget().tui;
@@ -426,12 +446,20 @@ test("turn_end and agent_end re-check expansion without a widget render", async 
   await flushMicrotasks();
   assert.equal(tui.state.invalidate, 2);
   assert.equal(tui.state.requestRender, 2);
+
+  // No expansion change -> no refresh.
+  await harness.emit("turn_end", ctx);
+  await harness.emit("agent_end", ctx);
+  await flushMicrotasks();
+  assert.equal(tui.state.invalidate, 2);
+  assert.equal(tui.state.requestRender, 2);
+
+  assertNoForbiddenCalls(harness);
 });
 
-test("stale widget render, dispose, and pending refresh are ignored after a second session_start", async (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("stale widget render, dispose, and pending refresh are ignored after a second session_start", async () => {
   const harness = createHarness();
-  activate(harness, settingsFile);
+  activate(harness);
 
   await harness.emit("session_start", harness.makeCtx("tui"));
   const firstRegistration = harness.lastWidget();
@@ -458,9 +486,10 @@ test("stale widget render, dispose, and pending refresh are ignored after a seco
   assert.equal(firstTui.state.invalidate, 0, "stale queued refresh must not touch the old TUI");
   assert.equal(secondTui.state.invalidate, 0);
 
-  // A stale factory invocation yields a harmless zero-height widget.
+  // A stale factory invocation yields a harmless zero-height widget and does not capture the TUI.
   const staleWidget = harness.instantiateWidget(firstRegistration, firstTui);
   assert.deepEqual(staleWidget.render(80), []);
+  staleWidget.dispose?.();
 
   // A stale render and stale dispose must not affect the new generation.
   harness.setExpanded(false);
@@ -475,12 +504,21 @@ test("stale widget render, dispose, and pending refresh are ignored after a seco
   assert.equal(secondTui.state.invalidate, 1);
   assert.equal(secondTui.state.requestRender, 1);
   assert.equal(firstTui.state.invalidate, 0);
+
+  // The stale factory must not have overwritten the second generation's captured TUI.
+  resetTuiCalls(secondTui);
+  harness.setExpanded(true);
+  secondWidget.render(80);
+  await flushMicrotasks();
+  assert.equal(secondTui.state.invalidate, 1);
+  assert.equal(firstTui.state.invalidate, 0);
+
+  assertNoForbiddenCalls(harness);
 });
 
-test("current-generation dispose clears the captured TUI and prevents later refreshes", async (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("current-generation dispose clears the captured TUI and prevents later refresh", async () => {
   const harness = createHarness();
-  activate(harness, settingsFile);
+  activate(harness);
   const ctx = harness.makeCtx("tui");
   await harness.emit("session_start", ctx);
   const registration = harness.lastWidget();
@@ -508,12 +546,13 @@ test("current-generation dispose clears the captured TUI and prevents later refr
   await flushMicrotasks();
   assert.equal(tui.state.invalidate, 0);
   assert.equal(tui.state.requestRender, 0);
+
+  assertNoForbiddenCalls(harness);
 });
 
-test("old widget disposal before a second session_start does not invalidate the old TUI", async (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("old widget disposal before a second session_start does not invalidate the old TUI", async () => {
   const harness = createHarness();
-  activate(harness, settingsFile);
+  activate(harness);
 
   await harness.emit("session_start", harness.makeCtx("tui"));
   const firstRegistration = harness.lastWidget();
@@ -537,98 +576,20 @@ test("old widget disposal before a second session_start does not invalidate the 
   assert.equal(firstTui.state.requestRender, 0);
   assert.equal(secondTui.state.invalidate, 1);
   assert.equal(secondTui.state.requestRender, 1);
-});
 
-test("session_start reloads settings and clears the observable preview cache", async (t) => {
-  const { settingsFile } = createTempSettings(t);
-  const harness = createHarness();
-  const cache = new PreviewCache();
-  activate(harness, settingsFile, { previewCache: cache });
-  const ctx = harness.makeCtx("tui");
-
-  // Initial factory load uses defaults because the file is missing.
-  assert.match(harness.transform(LONG_TRACE), /… 15 earlier, ctrl\+o/);
-  assert.equal(cache.stats().size, 1);
-  assert.equal(existsSync(settingsFile), false);
-
-  mkdirSync(dirname(settingsFile), { recursive: true });
-  writeFileSync(
-    settingsFile,
-    JSON.stringify({ enabled: true, previewRows: 2, thresholdRows: 0, side: "head" }),
-  );
-
-  await harness.emit("session_start", ctx);
-  assert.equal(cache.stats().size, 0, "session_start must clear the preview cache");
-  assert.equal(cache.stats().hits, 0);
-  assert.equal(cache.stats().misses, 0);
-
-  const headPreview = harness.transform(LONG_TRACE);
-  assert.match(headPreview, /… 18 earlier, ctrl\+o/);
-  assert.equal(cache.stats().size, 1);
-
-  await harness.runCommand("status", ctx);
-  const firstStatus = harness.notifications.at(-1)?.message ?? "";
-  assert.match(firstStatus, /previewRows=2/);
-  assert.match(firstStatus, /thresholdRows=0/);
-  assert.match(firstStatus, /side=head/);
-
-  writeFileSync(
-    settingsFile,
-    JSON.stringify({ enabled: true, previewRows: 4, thresholdRows: 1, side: "tail" }),
-  );
-
-  await harness.emit("session_start", ctx);
-  assert.equal(cache.stats().size, 0, "second session_start must clear the preview cache");
-  assert.equal(cache.stats().hits, 0);
-  assert.equal(cache.stats().misses, 0);
-
-  const tailPreview = harness.transform(LONG_TRACE);
-  assert.match(tailPreview, /… 16 earlier, ctrl\+o/);
-  assert.equal(cache.stats().size, 1);
-
-  await harness.runCommand("status", ctx);
-  const secondStatus = harness.notifications.at(-1)?.message ?? "";
-  assert.match(secondStatus, /previewRows=4/);
-  assert.match(secondStatus, /thresholdRows=1/);
-  assert.match(secondStatus, /side=tail/);
   assertNoForbiddenCalls(harness);
 });
 
-test("non-TUI session_start skips widget registration and keeps the command functional", async (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("non-TUI session_start skips widget registration and clears a previously captured TUI", async () => {
   const harness = createHarness();
-  activate(harness, settingsFile);
-  const ctx = harness.makeCtx("print");
-  await harness.emit("session_start", ctx);
+  activate(harness);
 
+  await harness.emit("session_start", harness.makeCtx("print"));
   assert.equal(harness.widgetRegistrations.length, 0);
-  assert.equal(harness.notifications.length, 0);
+  assert.equal(harness.uiCalls.notify, 0);
 
   harness.setExpanded(false);
-  assert.match(harness.transform(LONG_TRACE), /… 15 earlier, ctrl\+o/);
-
-  await harness.runCommand("rows 7", ctx);
-  assert.equal(existsSync(settingsFile), true);
-  assert.deepEqual(JSON.parse(readFileSync(settingsFile, "utf8")), {
-    enabled: true,
-    previewRows: 7,
-    thresholdRows: 2,
-    side: "tail",
-  });
-  assert.equal(harness.notifications.at(-1)?.type, "info");
-
-  await harness.runCommand("status", ctx);
-  const status = harness.notifications.at(-1)?.message ?? "";
-  assert.match(status, /previewRows=7/);
-  assert.match(status, /hideThinkingBlock=false/);
-  assert.match(status, /expanded=false/);
-  assertNoForbiddenCalls(harness);
-});
-
-test("non-TUI session_start clears a previously captured TUI reference", async (t) => {
-  const { settingsFile } = createTempSettings(t);
-  const harness = createHarness();
-  activate(harness, settingsFile);
+  assert.match(harness.transform(LONG_TRACE), /… 15 more, ctrl\+o/);
 
   await harness.emit("session_start", harness.makeCtx("tui"));
   const registration = harness.lastWidget();
@@ -638,257 +599,63 @@ test("non-TUI session_start clears a previously captured TUI reference", async (
 
   await harness.emit("session_start", harness.makeCtx("print"));
   harness.setExpanded(true);
+  await harness.emit("turn_end", harness.makeCtx("print"));
+  await flushMicrotasks();
   widget.render(80);
   await flushMicrotasks();
   assert.equal(tui.state.invalidate, 0);
   assert.equal(tui.state.requestRender, 0);
-});
 
-test("session_start warns once about invalid settings in TUI mode", async (t) => {
-  const { settingsFile } = createTempSettings(t);
-  mkdirSync(join(settingsFile, ".."), { recursive: true });
-  writeFileSync(settingsFile, JSON.stringify({ previewRows: 0 }));
-  const harness = createHarness();
-  activate(harness, settingsFile);
-  harness.notifications.length = 0;
+  assert.equal(harness.transform(LONG_TRACE), LONG_TRACE);
 
-  await harness.emit("session_start", harness.makeCtx("tui"));
-  assert.equal(harness.notifications.length, 1);
-  assert.equal(harness.notifications[0]!.type, "warning");
-  assert.match(harness.notifications[0]!.message, /previewRows/);
-
-  await harness.runCommand("status");
-  assert.match(harness.notifications.at(-1)?.message ?? "", /previewRows=5/);
   assertNoForbiddenCalls(harness);
 });
 
-test("status reports effective config, expansion, and hideThinkingBlock without touching the file", async (t) => {
-  const { settingsFile } = createTempSettings(t);
-  const harness = createHarness();
-  activate(harness, settingsFile);
-  harness.setExpanded(true);
-  harness.settings["hideThinkingBlock"] = true;
-
-  await harness.runCommand("status");
-  const message = harness.notifications.at(-1)?.message ?? "";
-  assert.equal(harness.notifications.at(-1)?.type, "info");
-  assert.match(message, /enabled=true/);
-  assert.match(message, /previewRows=5/);
-  assert.match(message, /thresholdRows=2/);
-  assert.match(message, /side=tail/);
-  assert.match(message, /expanded=true/);
-  assert.match(message, /hideThinkingBlock=true/);
-  assert.equal(existsSync(settingsFile), false);
-
-  await harness.runCommand("");
-  const emptyArgsMessage = harness.notifications.at(-1)?.message ?? "";
-  assert.match(emptyArgsMessage, /hideThinkingBlock=true/);
-  assert.equal(existsSync(settingsFile), false);
-  assertNoForbiddenCalls(harness);
-});
-
-test("status handles missing or throwing pi.getSettings", async (t) => {
-  const { settingsFile } = createTempSettings(t);
-  const harness = createHarness();
-  activate(harness, settingsFile);
-  const ctx = harness.makeCtx("print");
-  await harness.emit("session_start", ctx);
-
-  const piWithOptional = harness.pi as unknown as { getSettings?: () => unknown };
-  const original = piWithOptional.getSettings;
-  delete piWithOptional.getSettings;
-
-  await harness.runCommand("status", ctx);
-  assert.equal(harness.notifications.at(-1)?.type, "info");
-  assert.match(harness.notifications.at(-1)?.message ?? "", /hideThinkingBlock=false/);
-
-  piWithOptional.getSettings = () => {
-    throw new Error("settings unavailable");
-  };
-  await harness.runCommand("status", ctx);
-  assert.equal(harness.notifications.at(-1)?.type, "info");
-  assert.match(harness.notifications.at(-1)?.message ?? "", /hideThinkingBlock=false/);
-
-  piWithOptional.getSettings = original;
-  assertNoForbiddenCalls(harness);
-});
-
-test("mutating commands update config, save, clear cache, notify, and refresh TUI", async (t) => {
-  const { settingsFile } = createTempSettings(t);
+test("hidden-mode setting never affects rendering, is never read, and hidden label is never touched", async () => {
   const harness = createHarness();
   const cache = new PreviewCache();
-  activate(harness, settingsFile, { previewCache: cache });
-  const ctx = harness.makeCtx("tui");
-  await harness.emit("session_start", ctx);
-  const registration = harness.lastWidget();
-  const tui = registration.tui;
-  resetTuiCalls(tui);
+  activate(harness, { previewCache: cache });
+  await harness.emit("session_start", harness.makeCtx("tui"));
 
-  // Populate the injected cache before observing resets.
-  harness.transform(LONG_TRACE);
-  assert.equal(cache.stats().size, 1);
-  cache.clear();
-
-  const cases = [
-    { args: "off", expected: { enabled: false, previewRows: 5, thresholdRows: 2, side: "tail" }, pattern: /enabled=false/ },
-    { args: "rows 10", expected: { enabled: false, previewRows: 10, thresholdRows: 2, side: "tail" }, pattern: /previewRows=10/ },
-    { args: "threshold 3", expected: { enabled: false, previewRows: 10, thresholdRows: 3, side: "tail" }, pattern: /thresholdRows=3/ },
-    { args: "side head", expected: { enabled: false, previewRows: 10, thresholdRows: 3, side: "head" }, pattern: /side=head/ },
-    { args: "on", expected: { enabled: true, previewRows: 10, thresholdRows: 3, side: "head" }, pattern: /enabled=true/ },
-  ];
-
-  let expectedInvalidates = 0;
-  for (const entry of cases) {
-    cache.store("probe-key", "probe-source", "probe-output");
-    assert.equal(cache.stats().size, 1);
-    const notificationsBefore = harness.notifications.length;
-    await harness.runCommand(entry.args, ctx);
-
-    assert.equal(cache.stats().size, 0, `cache should clear for ${entry.args}`);
-    assert.equal(cache.stats().hits, 0);
-    assert.equal(cache.stats().misses, 0);
-    assert.deepEqual(JSON.parse(readFileSync(settingsFile, "utf8")), entry.expected);
-    expectedInvalidates += 1;
-    assert.equal(tui.state.invalidate, expectedInvalidates);
-    assert.equal(tui.state.requestRender, expectedInvalidates);
-
-    const newNotifications = harness.notifications.slice(notificationsBefore);
-    assert.equal(newNotifications.length, 1);
-    assert.equal(newNotifications[0]!.type, "info");
-    assert.match(newNotifications[0]!.message, entry.pattern);
-  }
-  assertNoForbiddenCalls(harness);
-});
-
-test("valid command boundaries rows 50 and threshold 0 are accepted", async (t) => {
-  const { settingsFile } = createTempSettings(t);
-  const harness = createHarness();
-  activate(harness, settingsFile);
-  const ctx = harness.makeCtx("tui");
-  await harness.emit("session_start", ctx);
-
-  await harness.runCommand("rows 50", ctx);
-  assert.deepEqual(JSON.parse(readFileSync(settingsFile, "utf8")), {
-    enabled: true,
-    previewRows: 50,
-    thresholdRows: 2,
-    side: "tail",
-  });
-
-  await harness.runCommand("threshold 0", ctx);
-  assert.deepEqual(JSON.parse(readFileSync(settingsFile, "utf8")), {
-    enabled: true,
-    previewRows: 50,
-    thresholdRows: 0,
-    side: "tail",
-  });
-
-  await harness.runCommand("status", ctx);
-  const status = harness.notifications.at(-1)?.message ?? "";
-  assert.match(status, /previewRows=50/);
-  assert.match(status, /thresholdRows=0/);
-  assertNoForbiddenCalls(harness);
-});
-
-test("invalid command arguments notify usage errors and change nothing", async (t) => {
-  const { settingsFile } = createTempSettings(t);
-  const harness = createHarness();
-  activate(harness, settingsFile);
-  const ctx = harness.makeCtx("tui");
-  await harness.emit("session_start", ctx);
-  const tui = harness.lastWidget().tui;
-
-  await harness.runCommand("rows 10", ctx);
-  const fileBefore = readFileSync(settingsFile, "utf8");
-  const invalidatesBefore = tui.state.invalidate;
-  const rendersBefore = tui.state.requestRender;
-
-  const invalidArgs = [
-    "rows 0",
-    "rows 51",
-    "rows abc",
-    "rows 3 4",
-    "rows",
-    "threshold -1",
-    "threshold 51",
-    "threshold x",
-    "side middle",
-    "side",
-    "side head extra",
-    "on extra",
-    "off extra",
-    "bogus",
-    "status extra",
-  ];
-
-  for (const args of invalidArgs) {
-    const notificationsBefore = harness.notifications.length;
-    await harness.runCommand(args, ctx);
-    const added = harness.notifications.slice(notificationsBefore);
-    assert.equal(added.length, 1, `expected one notification for ${args}`);
-    assert.equal(added[0]!.type, "error", `expected error for ${args}`);
-    assert.match(added[0]!.message, /Usage: \/collapse-thinking/);
-    assert.equal(readFileSync(settingsFile, "utf8"), fileBefore, `file changed for ${args}`);
-    assert.equal(tui.state.invalidate, invalidatesBefore);
-    assert.equal(tui.state.requestRender, rendersBefore);
-  }
-
-  await harness.runCommand("status", ctx);
-  assert.match(harness.notifications.at(-1)?.message ?? "", /previewRows=10/);
-  assertNoForbiddenCalls(harness);
-});
-
-test("save failure warns, keeps the in-memory change, and still refreshes TUI", async (t) => {
-  const { settingsFile } = createTempSettings(t);
-  const harness = createHarness();
-  activate(harness, settingsFile);
-  const ctx = harness.makeCtx("tui");
-  await harness.emit("session_start", ctx);
-  const tui = harness.lastWidget().tui;
-  resetTuiCalls(tui);
-
-  await harness.runCommand("rows 10", ctx);
-  assert.equal(tui.state.invalidate, 1);
-
-  // Replace the settings file with a directory so the next save fails.
-  rmSync(settingsFile);
-  mkdirSync(settingsFile);
-
-  const notificationsBefore = harness.notifications.length;
-  await harness.runCommand("rows 11", ctx);
-  const added = harness.notifications.slice(notificationsBefore);
-  assert.equal(added.length, 1);
-  assert.equal(added[0]!.type, "warning");
-  assert.match(added[0]!.message, /could not save/);
-  assert.equal(tui.state.invalidate, 2);
-  assert.equal(tui.state.requestRender, 2);
-
-  await harness.runCommand("status", ctx);
-  assert.match(harness.notifications.at(-1)?.message ?? "", /previewRows=11/);
-  assertNoForbiddenCalls(harness);
-});
-
-test("hidden-mode setting is independent, read-only status input, and hidden label is never touched", async (t) => {
-  const { settingsFile } = createTempSettings(t);
-  const harness = createHarness();
-  activate(harness, settingsFile);
-  const ctx = harness.makeCtx("tui");
-  await harness.emit("session_start", ctx);
-
-  harness.settings["hideThinkingBlock"] = false;
+  harness.setHiddenThinkingBlock(false);
   const previewWhenVisible = harness.transform(LONG_TRACE);
-  harness.settings["hideThinkingBlock"] = true;
+  assert.match(previewWhenVisible, /… 15 more, ctrl\+o/);
+
+  cache.clear();
+  harness.setHiddenThinkingBlock(true);
   const previewWhenHidden = harness.transform(LONG_TRACE);
   assert.equal(previewWhenHidden, previewWhenVisible);
-  assert.equal(harness.settingsReads, 0, "transformer must not read hideThinkingBlock");
+  assert.equal(harness.settingsReads, 0);
+  assert.equal(harness.hiddenThinkingBlockReads, 0);
+  assert.equal(harness.uiCalls.setHiddenThinkingLabel, 0);
 
-  await harness.runCommand("status", ctx);
-  assert.match(harness.notifications.at(-1)?.message ?? "", /hideThinkingBlock=true/);
-  assert.equal(harness.settingsReads, 1);
+  assertNoForbiddenCalls(harness);
+});
 
-  harness.settings["hideThinkingBlock"] = false;
-  await harness.runCommand("status", ctx);
-  assert.match(harness.notifications.at(-1)?.message ?? "", /hideThinkingBlock=false/);
+test("streaming appends keep the fixed head preview and finished rendering adds the hidden line count", async () => {
+  const harness = createHarness();
+  activate(harness);
+  await harness.emit("session_start", harness.makeCtx("tui"));
+
+  const initialLines = Array.from({ length: 12 }, (_, index) => `thought ${index + 1}`);
+  const streamingInitial = harness.transform(initialLines.join("\n"), { isStreaming: true });
+  assert.ok(
+    streamingInitial.startsWith("thought 1\nthought 2\nthought 3\nthought 4\nthought 5\n\n"),
+  );
+  assert.ok(streamingInitial.endsWith("<dim>… ctrl+o</dim>"));
+  assert.doesNotMatch(streamingInitial, /\d+ more/);
+
+  const appendedLines = [...initialLines, "thought 13", "thought 14"];
+  const streamingAppended = harness.transform(appendedLines.join("\n"), { isStreaming: true });
+  const headOf = (value: string) => value.split("\n\n")[0];
+  assert.equal(headOf(streamingAppended), headOf(streamingInitial));
+  assert.equal(streamingAppended, streamingInitial);
+  assert.doesNotMatch(streamingAppended, /thought 13/);
+
+  const finished = harness.transform(appendedLines.join("\n"), { isStreaming: false });
+  assert.equal(headOf(finished), headOf(streamingInitial));
+  assert.ok(finished.endsWith("<dim>… 9 more, ctrl+o</dim>"));
+  assert.doesNotMatch(finished, /thought 13/);
 
   assertNoForbiddenCalls(harness);
 });

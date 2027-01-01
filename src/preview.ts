@@ -1,11 +1,6 @@
 import { wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
-export interface PreviewConfig {
-  enabled: boolean;
-  previewRows: number;
-  thresholdRows: number;
-  side: "tail" | "head";
-}
+export const PREVIEW_ROWS = 5;
 
 export interface PreviewTheme {
   fg(token: string, text: string): string;
@@ -20,8 +15,8 @@ export interface PreviewCacheStats {
 }
 
 export interface PreviewEnvironment {
-  theme?: PreviewTheme;
   expanded: boolean;
+  theme?: PreviewTheme;
   cache?: PreviewCache;
 }
 
@@ -99,20 +94,13 @@ export class PreviewCache {
   }
 }
 
-interface OpenFence {
-  char: "`" | "~";
-  length: number;
-  line: string;
-}
-
 export function renderThinkingPreview(
   markdown: string,
   availableWidth: number,
   isStreaming: boolean,
-  config: PreviewConfig,
   env: PreviewEnvironment,
 ): string {
-  if (!config.enabled || env.expanded === true || markdown.trim() === "") {
+  if (env.expanded === true || markdown.trim() === "") {
     return markdown;
   }
 
@@ -120,25 +108,19 @@ export function renderThinkingPreview(
   const cache = env.cache;
 
   if (!cache) {
-    return computePreview(markdown, width, isStreaming, config, env.theme);
+    return computePreview(markdown, width, isStreaming, env.theme);
   }
 
   const widthBucket = Math.floor(width / 16);
-  const configKey = JSON.stringify({
-    enabled: config.enabled,
-    previewRows: config.previewRows,
-    thresholdRows: config.thresholdRows,
-    side: config.side,
-  });
   const themeKey = themeFingerprint(env.theme);
-  const key = `${widthBucket}\u0000${configKey}\u0000${isStreaming ? "1" : "0"}\u0000${themeKey}\u0000${markdown.length}`;
+  const key = `${widthBucket}\u0000${isStreaming ? "1" : "0"}\u0000${themeKey}\u0000${markdown.length}`;
 
   const cached = cache.lookup(key, markdown);
   if (cached !== undefined) {
     return cached;
   }
 
-  const output = computePreview(markdown, width, isStreaming, config, env.theme);
+  const output = computePreview(markdown, width, isStreaming, env.theme);
   cache.store(key, markdown, output);
   return output;
 }
@@ -147,7 +129,6 @@ function computePreview(
   markdown: string,
   width: number,
   isStreaming: boolean,
-  config: PreviewConfig,
   theme: PreviewTheme | undefined,
 ): string {
   const source = markdown.replace(/\r\n?/g, "\n");
@@ -158,68 +139,38 @@ function computePreview(
   });
   const totalRows = lineRows.reduce((sum, rows) => sum + rows, 0);
 
-  if (totalRows <= config.previewRows + config.thresholdRows) {
+  if (totalRows <= PREVIEW_ROWS) {
     return markdown;
   }
 
-  let hiddenSourceLines = 0;
-  let previewLines: string[];
-
-  if (config.side === "head") {
-    let endIndex = 0;
-    let selectedRows = 0;
-    for (let i = 0; i < lines.length; i += 1) {
-      const rows = lineRows[i] ?? 1;
-      if (i === 0) {
-        selectedRows = rows;
-        endIndex = 1;
-        continue;
-      }
-      if (selectedRows + rows > config.previewRows) break;
-      selectedRows += rows;
-      endIndex = i + 1;
+  let endIndex = 0;
+  let selectedRows = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    const rows = lineRows[i] ?? 1;
+    if (i === 0) {
+      selectedRows = rows;
+      endIndex = 1;
+      continue;
     }
-
-    hiddenSourceLines = lines.length - endIndex;
-    if (hiddenSourceLines <= 0) {
-      return markdown;
-    }
-
-    const selectedLines = lines.slice(0, endIndex);
-    previewLines = [...selectedLines];
-    const openAtEnd = scanFenceLines(selectedLines, undefined);
-    if (openAtEnd) {
-      previewLines.push(openAtEnd.char.repeat(openAtEnd.length));
-    }
-  } else {
-    let startIndex = lines.length - 1;
-    let selectedRows = lineRows[lines.length - 1] ?? 1;
-    for (let i = lines.length - 2; i >= 0; i -= 1) {
-      const rows = lineRows[i] ?? 1;
-      if (selectedRows + rows > config.previewRows) break;
-      selectedRows += rows;
-      startIndex = i;
-    }
-
-    hiddenSourceLines = startIndex;
-    if (hiddenSourceLines <= 0) {
-      return markdown;
-    }
-
-    const selectedLines = lines.slice(startIndex);
-    const openBefore = scanFenceLines(lines.slice(0, startIndex), undefined);
-    previewLines = [];
-    if (openBefore) {
-      previewLines.push(openBefore.line);
-    }
-    previewLines.push(...selectedLines);
-    const openAtEnd = scanFenceLines(selectedLines, openBefore);
-    if (openAtEnd) {
-      previewLines.push(openAtEnd.char.repeat(openAtEnd.length));
-    }
+    if (selectedRows + rows > PREVIEW_ROWS) break;
+    selectedRows += rows;
+    endIndex = i + 1;
   }
 
-  const hintText = isStreaming ? "… ctrl+o" : `… ${hiddenSourceLines} earlier, ctrl+o`;
+  const hiddenSourceLines = lines.length - endIndex;
+  if (hiddenSourceLines <= 0) {
+    return markdown;
+  }
+
+  const previewLines = lines.slice(0, endIndex);
+  const openAtEnd = scanFenceLines(previewLines, undefined);
+  if (openAtEnd) {
+    previewLines.push(openAtEnd.char.repeat(openAtEnd.length));
+  }
+
+  const hintText = isStreaming
+    ? "… ctrl+o"
+    : `… ${hiddenSourceLines} more, ctrl+o`;
   const hint = styleHint(theme, hintText);
   return `${previewLines.join("\n")}\n\n${hint}`;
 }
@@ -265,6 +216,12 @@ function styleHint(theme: PreviewTheme | undefined, hintText: string): string {
     // Fall back to plain text when the theme is not available.
   }
   return hintText;
+}
+
+interface OpenFence {
+  char: "`" | "~";
+  length: number;
+  line: string;
 }
 
 function matchOpeningFence(line: string): OpenFence | undefined {

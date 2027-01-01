@@ -1,6 +1,6 @@
 # pi-collapse-thinking
 
-A display-only Pi extension (target: **Pi 1.12.0**) that collapses long visible assistant thinking traces to a compact preview plus a dim hint line, instead of rendering the full trace every time. It reuses Pi's existing global Ctrl+O tool-output expansion state — there is no separate keybinding or per-run expansion — and it never changes Pi's settings, session JSONL, model context, hidden-thinking labels, themes, or Pi core code. Short traces render unchanged.
+A display-only Pi extension for **Pi 1.12.0** that collapses long visible assistant thinking traces in the interactive TUI to a compact preview plus a dim hint line. It reuses Pi's existing global Ctrl+O tool-output expansion state instead of adding its own shortcut or state, and it never changes Pi's settings, hidden-thinking behavior, session JSONL, model context, exports, shares, or core code. The full thinking trace remains intact everywhere; only the interactive rendering is shortened.
 
 ## Requirements
 
@@ -18,81 +18,35 @@ For local development from a clone of this repo, load only this checkout explici
 pi -ne -e ./index.ts
 ```
 
-## What it does
+## Behavior
 
-When thinking is visible and tool output is collapsed (the Ctrl+O state), a long trace is replaced by a short preview and a hint. The defaults are:
+When thinking is visible and tool output is collapsed (the Ctrl+O state), a thinking trace is shown as:
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `previewRows` | `5` | Visual rows shown in the preview. The hint line is additional. |
-| `thresholdRows` | `2` | Extra rows allowed before collapsing kicks in. |
-| `side` | `"tail"` | Show the last (`"tail"`) or first (`"head"`) rows of the trace. |
-| `enabled` | `true` | Turn the preview on or off entirely. |
-
-Collapse only happens when the total visual rows exceed `previewRows + thresholdRows` — at the defaults, a trace of 7 or fewer rows renders unchanged with no hint, and a trace of 8 or more rows collapses to 5 preview rows plus the hint.
-
-Behavior details:
-
-- **Tail by default, head optional.** `"tail"` shows the most recent reasoning, so a streaming preview rolls forward as new text arrives. With `"head"` it shows the first rows instead.
-- **Whole source lines only.** Truncation never cuts in the middle of a Markdown source line, and at least one source line is always included — so a single long wrapped line may overshoot the preview budget.
-- **Fences stay balanced.** If a slice starts or ends inside a fenced code block, the extension prepends/appends a matching fence line (synthetic fence lines don't count toward `previewRows`), and the hint is placed outside any fence, separated by a blank line.
-- **Hint wording.** Once finished: `… {N} earlier, ctrl+o`, where `N` is the exact number of source lines omitted from the preview. While streaming: `… ctrl+o`, with no number until the message finishes and the exact count appears on the final render. The hint is styled with the current theme's dim style when a theme is available.
-- **Short traces are untouched.** If no collapse is needed, or the extension is disabled, or tool output is expanded, the original Markdown is returned unchanged.
+- **Fixed first-5-row preview.** The collapsed preview shows the first 5 visual rows of the trace at the current width, followed by a separate dim hint line. The hint line is additional to those 5 rows. The preview is head-only and does not roll: while a message streams, the preview stays anchored to the beginning of the trace, and a trace that starts short renders in full until it grows past the preview.
+- **Short traces are unchanged.** A trace that fits within 5 visual rows renders exactly as received, with no hint.
+- **Whole source lines only.** Preview selection takes whole Markdown source lines from the start until adding the next line would exceed the 5-row budget, always including at least the first line — so a single long wrapped line may overshoot the budget. If no source lines would be hidden, the trace renders unchanged with no hint.
+- **Fences stay balanced.** When the selected head slice ends inside a fenced code block, a matching closing fence is appended before the hint. The hint stays outside any fence.
+- **Hint wording.** When the message has finished, the hint reads `… N more, ctrl+o`, where `N` is the number of omitted source lines. While streaming, it reads `… ctrl+o` with no count. The hint uses the current theme's dim style when available.
 
 ## Expanding and hiding
 
-- **Ctrl+O (global expansion).** Pressing Pi's existing Ctrl+O (`app.tools.expand`) expands both tool output *and* thinking in full; pressing it again returns thinking to the preview. This is global across the whole conversation, not per-message or per-run, and the extension reads Pi's live expansion state rather than keeping its own toggle. It registers no new shortcut.
-- **Ctrl+T (Hide thinking) stays authoritative.** Pi's `hideThinkingBlock` setting (default Ctrl+T) still hides thinking entirely and shows Pi's normal hidden label (e.g. `Thinking...`) — no preview or hint in that mode. Unhiding returns to the preview (if Ctrl+O is collapsed) or the full trace (if expanded). The extension never reads or changes that setting for rendering, and never touches the hidden label.
-- **Mouse clicks are untouched.** Pi's existing per-run click behavior is left exactly as Pi implements it: clicking a visible thinking run collapses it to the hidden label, and clicking the hidden label reveals that run again (through this extension's preview when Ctrl+O is collapsed, or in full when expanded). Clicking does not toggle preview/full directly.
-
-## Configuration
-
-Settings are extension-owned and live in their own file inside Pi's agent directory (normally `~/.pi/agent`), i.e. `pi-collapse-thinking/settings.json` under that directory — separate from Pi's own `settings.json`, which this extension never edits. The file is **not created on startup**; with no file present, the defaults above apply. It is first created when you change a setting with the `/collapse-thinking` command (see below), and it is re-read on each session start, so hand edits take effect on reload/restart.
-
-```json
-{
-  "enabled": true,
-  "previewRows": 5,
-  "thresholdRows": 2,
-  "side": "tail"
-}
-```
-
-| Field | Type / validation |
-| --- | --- |
-| `enabled` | boolean |
-| `previewRows` | integer, 1–50 inclusive |
-| `thresholdRows` | integer, 0–50 inclusive |
-| `side` | `"tail"` or `"head"` |
-
-An invalid or unparseable file falls back to the defaults for the affected fields and reports a warning once in the TUI on session start; unknown keys are ignored. It never crashes Pi.
-
-## Command: `/collapse-thinking`
-
-```text
-/collapse-thinking              # same as: status
-/collapse-thinking status       # show effective config, global expansion state, and Pi's Hide-thinking value (read-only); saves nothing
-/collapse-thinking on           # enable previews
-/collapse-thinking off          # disable previews (full traces always)
-/collapse-thinking rows N       # set previewRows (1–50)
-/collapse-thinking threshold N  # set thresholdRows (0–50)
-/collapse-thinking side head|tail
-```
-
-A valid change applies immediately (and refreshes the TUI), updates the in-memory config, and saves the full config to the extension's settings file. Invalid arguments show usage and change nothing. If saving the file fails, you get a warning and the change is kept in memory for the current session only.
+- **Ctrl+O (global expansion).** Pi's existing Ctrl+O expansion state expands both tool output and thinking in full; toggling it back returns thinking to the preview. Expansion is global across the conversation and is read live from Pi, not tracked by the extension. No new shortcut is registered.
+- **Ctrl+T (Hide thinking) stays authoritative.** Pi's hidden thinking mode still hides thinking entirely and shows Pi's normal hidden label (for example, `Thinking...`), with no preview or hint. Unhiding returns to the preview when Ctrl+O is collapsed or to the full trace when expanded. The extension never reads or modifies Pi's hidden-thinking setting or label.
+- **Mouse clicks are untouched.** Pi's native per-run click behavior remains exactly as Pi implements it: clicking a visible thinking run collapses it to the hidden label, and clicking the hidden label reveals it again (through the preview when collapsed, or in full when expanded). Clicking does not toggle preview/full directly.
 
 ## Limitations
 
-- **Estimated rows.** Visual row counts are estimated from the raw Markdown source lines wrapped at the current width, not from Pi's rendered Markdown layout. Headings, tables, nested lists, LaTeX/Mermaid-like constructs, or other unusual Markdown may differ by a few rows, and code-fence balancing is best-effort.
-- **Literal `ctrl+o` in the hint.** The hint always says `ctrl+o`, even if you remap `app.tools.expand` to another key. Expansion still follows whatever key Pi uses, because the extension reads Pi's expansion state — only the wording is fixed.
-- **Width fuzzing.** Previews are cached in 16-column width buckets to make resize handling cheap, so within a bucket the preview may be a row or two over/under the target budget. This is cosmetic only.
-- **Other Markdown transformers.** If another extension also transforms `assistant-thinking` Markdown, it runs before or after this one (in load order); this extension operates on the Markdown it receives and keeps its hint simple plain text.
-- **Exports and sessions keep everything.** HTML export, share output, and session JSONL contain the full thinking, unaffected by this extension — as does the model context. Only the interactive TUI rendering is collapsed.
-- **Hidden mode shows the label, not a preview.** With Hide thinking on, you get Pi's normal `Thinking...` label. That is intentional: Ctrl+T remains authoritative.
-- **Main-screen scrollback.** On the main (non-fullscreen) screen, lines already committed to scrollback may not be erased when a huge expanded trace collapses again; that is a Pi renderer characteristic, not something this extension controls.
+- **Estimated rows from raw Markdown.** Row counts come from wrapping the raw Markdown source lines at the current width, not from Pi's rendered layout. Headings, tables, nested lists, LaTeX/Mermaid-like constructs, or unusual Markdown may differ by a few rows, and fence balancing is best-effort.
+- **Literal `ctrl+o` wording.** The hint always says `ctrl+o`, even if `app.tools.expand` is remapped. Expansion still follows whatever key Pi uses; only the hint text is fixed.
+- **Width-cache drift.** Previews are cached in 16-column width buckets to keep resizing cheap, so within a bucket the preview may be a row or two over or under the target budget. This is cosmetic and recomputes when crossing a bucket.
+- **Other Markdown transformers.** If another extension also transforms `assistant-thinking` Markdown, this extension operates on the Markdown it receives (in load order) and keeps its hint as simple plain text.
+- **Exports and sessions keep full thinking.** HTML export, share output, session JSONL, and model context all contain the full thinking, unaffected by this extension. Only interactive TUI rendering is collapsed.
+- **Hidden mode shows the label, not a preview.** With Hide thinking on, Pi's normal label is shown; the extension does not transform or replace it.
+- **Main-screen scrollback.** On the main (non-fullscreen) screen, lines already committed to scrollback may not be erased when a large expanded trace collapses again. That is a Pi renderer characteristic, not something this extension controls.
 
-## Persistence and restart behavior
+## Persistence and restart
 
-- **Extension settings** persist in `pi-collapse-thinking/settings.json` in the agent directory once changed via the command.
-- **Global expansion (Ctrl+O)** is Pi's in-memory state: it is not persisted by this extension and resets to collapsed when the Pi process restarts.
-- **Hide thinking (Ctrl+T)** persists through Pi's own settings, independently of this extension; the extension never modifies it.
+- **Expansion state is in memory.** Ctrl+O expansion is Pi's in-memory state; this extension does not persist it, so it resets to collapsed when Pi restarts.
+- **Full thinking stays in the session.** Session JSONL and exports are never rewritten by this extension.
+- **Hide thinking is Pi's own state.** Ctrl+T / `hideThinkingBlock` persists through Pi's settings independently of this extension, which never modifies it.
+- **No extension-owned persisted state.** The extension writes no files and keeps only transient render caches for the current process.
