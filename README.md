@@ -22,11 +22,10 @@ pi -ne -e ./index.ts
 
 When thinking is visible and tool output is collapsed (the Ctrl+O state), a thinking trace is shown as:
 
-- **Fixed first-5-row preview.** The collapsed preview shows the first 5 visual rows of the trace at the current width, followed by a separate dim hint line. The hint line is additional to those 5 rows. The preview is head-only and does not roll: while a message streams, the preview stays anchored to the beginning of the trace, and a trace that starts short renders in full until it grows past the preview.
-- **Short traces are unchanged.** A trace that fits within 5 visual rows renders exactly as received, with no hint.
-- **Whole source lines only.** Preview selection takes whole Markdown source lines from the start until adding the next line would exceed the 5-row budget, always including at least the first line — so a single long wrapped line may overshoot the budget. If no source lines would be hidden, the trace renders unchanged with no hint.
-- **Fences stay balanced.** When the selected head slice ends inside a fenced code block, a matching closing fence is appended before the hint. The hint stays outside any fence.
-- **Hint wording.** When the message has finished, the hint reads `… N more, ctrl+o`, where `N` is the number of omitted source lines. While streaming, it reads `… ctrl+o` with no count. The hint uses the current theme's dim style when available.
+- **Hard five-line preview.** The collapsed preview shows at most 5 visible displayed content lines (counted after wrapping at the current width), followed by a separate dim hint line. If the trace exceeds 5 visible lines, the preview shows the first 5 visible lines, cutting the 5th mid-line if needed; a single long paragraph with no newlines collapses to its first 5 visible lines plus the hint. The preview is head-only and does not roll: while a message streams, the preview stays anchored to the beginning of the trace, and a trace that starts short renders in full until it grows past the preview.
+- **Short traces are unchanged.** A trace that fits within 5 visible lines renders exactly as received, with no hint.
+- **Fences stay balanced.** When the preview ends inside a fenced code block, a matching closing fence is appended before the hint. The closing fence counts as one of the 5 content lines, so it never adds a sixth visible line. The hint stays outside any fence.
+- **Hint wording.** When the message has finished, the hint reads `… N more, ctrl+o`, where `N` is the number of source lines not shown in full (a partially cut line counts as hidden). While streaming, it reads `… ctrl+o` with no count. The hint uses the current theme's dim style when available.
 
 ## Expanding and hiding
 
@@ -38,7 +37,7 @@ When thinking is visible and tool output is collapsed (the Ctrl+O state), a thin
 
 - **Estimated rows from raw Markdown.** Row counts come from wrapping the raw Markdown source lines at the current width, not from Pi's rendered layout. Headings, tables, nested lists, LaTeX/Mermaid-like constructs, or unusual Markdown may differ by a few rows, and fence balancing is best-effort.
 - **Literal `ctrl+o` wording.** The hint always says `ctrl+o`, even if `app.tools.expand` is remapped. Expansion still follows whatever key Pi uses; only the hint text is fixed.
-- **Width-cache drift.** Previews are cached in 16-column width buckets to keep resizing cheap, so within a bucket the preview may be a row or two over or under the target budget. This is cosmetic and recomputes when crossing a bucket.
+- **Width-cache drift.** Previews are cached in 16-column width buckets to keep resizing cheap, so within a bucket wrap differences can cause minor cosmetic drift in the exact cut position. It recomputes when crossing a bucket.
 - **Other Markdown transformers.** If another extension also transforms `assistant-thinking` Markdown, this extension operates on the Markdown it receives (in load order) and keeps its hint as simple plain text.
 - **Exports and sessions keep full thinking.** HTML export, share output, session JSONL, and model context all contain the full thinking, unaffected by this extension. Only interactive TUI rendering is collapsed.
 - **Hidden mode shows the label, not a preview.** With Hide thinking on, Pi's normal label is shown; the extension does not transform or replace it.

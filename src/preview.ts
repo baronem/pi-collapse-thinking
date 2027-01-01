@@ -133,46 +133,48 @@ function computePreview(
 ): string {
   const source = markdown.replace(/\r\n?/g, "\n");
   const lines = source.split("\n");
-  const lineRows = lines.map((line) => {
-    const wrapped = wrapTextWithAnsi(line, width);
-    return Math.max(1, wrapped.length);
-  });
-  const totalRows = lineRows.reduce((sum, rows) => sum + rows, 0);
+  const wrappedLines = lines.map((line) => wrapTextWithAnsi(line, width));
+  const totalRows = wrappedLines.reduce(
+    (sum, rows) => sum + rows.length,
+    0,
+  );
 
   if (totalRows <= PREVIEW_ROWS) {
     return markdown;
   }
 
-  let endIndex = 0;
-  let selectedRows = 0;
-  for (let i = 0; i < lines.length; i += 1) {
-    const rows = lineRows[i] ?? 1;
-    if (i === 0) {
-      selectedRows = rows;
-      endIndex = 1;
-      continue;
+  const previewRows: string[] = [];
+  let remainingRows = PREVIEW_ROWS;
+  let fullyShownSourceLines = 0;
+
+  for (let i = 0; i < lines.length && remainingRows > 0; i += 1) {
+    const rows = wrappedLines[i] ?? [""];
+    if (rows.length <= remainingRows) {
+      previewRows.push(...rows);
+      remainingRows -= rows.length;
+      fullyShownSourceLines += 1;
+    } else {
+      previewRows.push(...rows.slice(0, remainingRows));
+      remainingRows = 0;
     }
-    if (selectedRows + rows > PREVIEW_ROWS) break;
-    selectedRows += rows;
-    endIndex = i + 1;
   }
 
-  const hiddenSourceLines = lines.length - endIndex;
-  if (hiddenSourceLines <= 0) {
-    return markdown;
-  }
+  const hiddenSourceLines = lines.length - fullyShownSourceLines;
 
-  const previewLines = lines.slice(0, endIndex);
-  const openAtEnd = scanFenceLines(previewLines, undefined);
+  const openAtEnd = scanFenceLines(previewRows, undefined);
   if (openAtEnd) {
-    previewLines.push(openAtEnd.char.repeat(openAtEnd.length));
+    previewRows.pop();
+    const stillOpen = scanFenceLines(previewRows, undefined);
+    if (stillOpen) {
+      previewRows.push(stillOpen.char.repeat(stillOpen.length));
+    }
   }
 
   const hintText = isStreaming
     ? "… ctrl+o"
     : `… ${hiddenSourceLines} more, ctrl+o`;
   const hint = styleHint(theme, hintText);
-  return `${previewLines.join("\n")}\n\n${hint}`;
+  return `${previewRows.join("\n")}\n\n${hint}`;
 }
 
 function themeFingerprint(theme: PreviewTheme | undefined): string {

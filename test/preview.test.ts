@@ -43,6 +43,11 @@ test("short traces at or below 5 visual rows return unchanged without a hint", (
   const wrappedShort = ["a".repeat(30), "b".repeat(30)].join("\n");
   assert.equal(wrapTextWithAnsi("a".repeat(30), 20).length, 2);
   assert.equal(render(wrappedShort, { width: 20 }), wrappedShort);
+
+  const wrappedFive = ["a".repeat(60), "b".repeat(40)].join("\n");
+  assert.equal(wrapTextWithAnsi("a".repeat(60), 20).length, 3);
+  assert.equal(wrapTextWithAnsi("b".repeat(40), 20).length, 2);
+  assert.equal(render(wrappedFive, { width: 20 }), wrappedFive);
 });
 
 test("boundary: exactly 5 rows stays unchanged and 6 rows collapses with a hint", () => {
@@ -54,7 +59,7 @@ test("boundary: exactly 5 rows stays unchanged and 6 rows collapses with a hint"
   assert.equal(render(six), `${lines.slice(0, 5).join("\n")}\n\n… 1 more, ctrl+o`);
 });
 
-test("head selection keeps whole leading source lines and counts hidden trailing lines", () => {
+test("collapsed preview takes the first 5 visible wrapped rows and counts hidden source lines", () => {
   const lines = Array.from({ length: 10 }, (_, i) => `source-${i}`);
   const out = render(lines.join("\n"));
   assert.equal(out, `${lines.slice(0, 5).join("\n")}\n\n… 5 more, ctrl+o`);
@@ -62,21 +67,43 @@ test("head selection keeps whole leading source lines and counts hidden trailing
   assert.ok(!out.includes("source-5"));
 });
 
-test("an overshooting first source line is included whole when trailing lines exist", () => {
+test("long first line and trailing lines cut at row 5 and count the partial line hidden", () => {
+  const width = 20;
   const longFirst = "x".repeat(140);
-  assert.equal(wrapTextWithAnsi(longFirst, 20).length, 7);
+  assert.equal(wrapTextWithAnsi(longFirst, width).length, 7);
   const lines = [longFirst, "tail 1", "tail 2"];
-  const out = render(lines.join("\n"), { width: 20 });
-  assert.equal(out, `${longFirst}\n\n… 2 more, ctrl+o`);
+  const expectedRows = wrapTextWithAnsi(longFirst, width).slice(0, 5);
+  const out = render(lines.join("\n"), { width });
+  assert.equal(out, `${expectedRows.join("\n")}\n\n… 3 more, ctrl+o`);
+
+  const partialLaterLines = ["s0", "s1", "s2", "s3", "z".repeat(60), "s5"];
+  const partialRow = wrapTextWithAnsi("z".repeat(60), width).slice(0, 1);
+  const partialLater = render(partialLaterLines.join("\n"), { width });
+  assert.equal(
+    partialLater,
+    `${[...partialLaterLines.slice(0, 4), ...partialRow].join("\n")}\n\n… 2 more, ctrl+o`,
+  );
 });
 
-test("a single long line covering all source lines is returned unchanged", () => {
+test("a single long line with no newlines collapses to its first 5 wrapped rows plus hint", () => {
   const source = "y".repeat(700);
-  assert.equal(render(source, { width: 80 }), source);
-  assert.equal(render(source, { width: 40 }), source);
+  for (const width of [80, 40]) {
+    const rows = wrapTextWithAnsi(source, width);
+    assert.ok(rows.length > 5);
+    const out = render(source, { width });
+    assert.equal(out, `${rows.slice(0, 5).join("\n")}\n\n… 1 more, ctrl+o`);
+    assert.equal(out.split("\n\n")[0]?.split("\n").length, 5);
+    assert.notEqual(out, source);
+  }
+
+  const streamingRows = wrapTextWithAnsi(source, 80).slice(0, 5);
+  assert.equal(
+    render(source, { width: 80, streaming: true }),
+    `${streamingRows.join("\n")}\n\n… ctrl+o`,
+  );
 });
 
-test("wrapping at width 80 vs 40 changes selected line count and hidden count", () => {
+test("wrapping at width 80 vs 40 changes preview rows and hidden count", () => {
   const lines = Array.from({ length: 10 }, (_, i) => `${i}`.padEnd(50, "z"));
   const source = lines.join("\n");
   const sample = lines[0] ?? "";
@@ -85,10 +112,60 @@ test("wrapping at width 80 vs 40 changes selected line count and hidden count", 
   assert.equal(wrapTextWithAnsi(sample, 40).length, 2);
 
   const wide = render(source, { width: 80 });
-  const narrow = render(source, { width: 40 });
-
   assert.equal(wide, `${lines.slice(0, 5).join("\n")}\n\n… 5 more, ctrl+o`);
-  assert.equal(narrow, `${lines.slice(0, 2).join("\n")}\n\n… 8 more, ctrl+o`);
+
+  const narrowRows = [
+    ...wrapTextWithAnsi(lines[0] ?? "", 40),
+    ...wrapTextWithAnsi(lines[1] ?? "", 40),
+    ...wrapTextWithAnsi(lines[2] ?? "", 40).slice(0, 1),
+  ];
+  const narrow = render(source, { width: 40 });
+  assert.equal(
+    narrow,
+    `${narrowRows.join("\n")}\n\n… 8 more, ctrl+o`,
+  );
+});
+
+test("preview content stays within 5 wrapped rows across widths and long inputs", () => {
+  const widths = [20, 40, 80, 95, 96];
+  const inputs = [
+    "x".repeat(900),
+    Array.from({ length: 100 }, (_, i) => `word${i}`).join(" "),
+    Array.from({ length: 12 }, (_, i) => `line ${i}`).join("\n"),
+    ["x".repeat(600), "tail 1", "tail 2"].join("\n"),
+    Array.from({ length: 8 }, (_, i) => `${i}`.padEnd(70, "q")).join("\n"),
+    ["```ts", "code 1", "code 2", "code 3", "code 4", "code 5", "code 6"].join("\n"),
+    ["~~~~py", "t1", "t2", "t3", "t4", "t5", "t6"].join("\n"),
+    ["text 1", "text 2", "text 3", "text 4", "```js", "inside a", "inside b"].join("\n"),
+    `${"a".repeat(120)}\r\nline 2\r\nline 3\r\nline 4\r\nline 5\r\nline 6`,
+    ["```ts", "a".repeat(200), "hidden 1", "hidden 2"].join("\n"),
+  ];
+
+  for (const width of widths) {
+    for (const source of inputs) {
+      const out = render(source, { width });
+      const separator = out.lastIndexOf("\n\n");
+      assert.ok(separator >= 0, `missing hint separator at width ${width}`);
+      const content = out.slice(0, separator);
+      const hint = out.slice(separator + 2);
+      assert.ok(hint.includes("ctrl+o"));
+      assert.ok(!hint.includes("\n"));
+
+      const contentLines = content.split("\n");
+      assert.ok(
+        contentLines.length <= PREVIEW_ROWS,
+        `content rows ${contentLines.length} exceed ${PREVIEW_ROWS} at width ${width}`,
+      );
+      const wrappedCount = contentLines.reduce(
+        (sum, line) => sum + wrapTextWithAnsi(line, width).length,
+        0,
+      );
+      assert.ok(
+        wrappedCount <= PREVIEW_ROWS,
+        `wrapped content rows ${wrappedCount} exceed ${PREVIEW_ROWS} at width ${width}`,
+      );
+    }
+  }
 });
 
 test("streaming keeps a static head preview and only finished adds the hidden count", () => {
@@ -113,14 +190,15 @@ test("streaming keeps a static head preview and only finished adds the hidden co
   assert.equal(render(five, { streaming: true }), five);
 });
 
-test("head slice ending inside a backtick fence appends a synthetic matching closer", () => {
+test("head preview ending inside a backtick fence closes within the 5-row cap", () => {
   const lines = ["```ts", ...Array.from({ length: 8 }, (_, i) => `code ${i + 1}`)];
   const out = render(lines.join("\n"));
   assert.equal(
     out,
-    ["```ts", "code 1", "code 2", "code 3", "code 4", "```"].join("\n") +
+    ["```ts", "code 1", "code 2", "code 3", "```"].join("\n") +
       "\n\n… 4 more, ctrl+o",
   );
+  assert.equal(out.split("\n\n")[0]?.split("\n").length, 5);
 });
 
 test("tilde fences keep their character and length when balancing", () => {
@@ -128,13 +206,13 @@ test("tilde fences keep their character and length when balancing", () => {
   const out = render(lines.join("\n"));
   assert.equal(
     out,
-    ["~~~~py", "tilde 1", "tilde 2", "tilde 3", "tilde 4", "~~~~"].join("\n") +
+    ["~~~~py", "tilde 1", "tilde 2", "tilde 3", "~~~~"].join("\n") +
       "\n\n… 4 more, ctrl+o",
   );
   assert.ok(!out.includes("```"));
 });
 
-test("head slice with fences indented by 1 to 3 spaces balances them", () => {
+test("head preview with fences indented by 1 to 3 spaces balances them", () => {
   for (const indent of [" ", "  ", "   "]) {
     const lines = [
       indent + "```ts",
@@ -148,10 +226,10 @@ test("head slice with fences indented by 1 to 3 spaces balances them", () => {
         "code 1",
         "code 2",
         "code 3",
-        "code 4",
         "```",
       ].join("\n") + "\n\n… 3 more, ctrl+o",
     );
+    assert.equal(out.split("\n\n")[0]?.split("\n").length, 5);
   }
 });
 
@@ -173,10 +251,10 @@ test("fence scanner honors fence length for shorter and longer closing fences", 
       "inside 1",
       "```",
       "inside 2",
-      "inside 3",
       "````",
     ].join("\n") + "\n\n… 2 more, ctrl+o",
   );
+  assert.equal(shorterCloserOut.split("\n\n")[0]?.split("\n").length, 5);
 
   const longerCloserLines = [
     "```",
@@ -194,12 +272,42 @@ test("fence scanner honors fence length for shorter and longer closing fences", 
   );
 });
 
+test("unclosed fence at the fifth row drops the last row and fits its closer within 5", () => {
+  const lines = [
+    "```ts",
+    "code 1",
+    "code 2",
+    "code 3",
+    "code 4",
+    "code 5",
+    "code 6",
+  ];
+  const out = render(lines.join("\n"));
+  assert.equal(
+    out,
+    ["```ts", "code 1", "code 2", "code 3", "```", "", "… 2 more, ctrl+o"].join(
+      "\n",
+    ),
+  );
+  const content = out.slice(0, out.lastIndexOf("\n\n"));
+  assert.equal(content.split("\n").length, 5);
+  assert.equal(content.split("\n")[4], "```");
+});
+
+test("dropping a fifth-row opening fence leaves no synthetic closer", () => {
+  const lines = ["p0", "p1", "p2", "p3", "```ts", "hidden"];
+  const out = render(lines.join("\n"));
+  assert.equal(out, `${["p0", "p1", "p2", "p3"].join("\n")}\n\n… 1 more, ctrl+o`);
+  assert.ok(!out.includes("```"));
+  assert.equal(out.slice(0, out.lastIndexOf("\n\n")).split("\n").length, 4);
+});
+
 test("unclosed streaming fence closes before the streaming hint", () => {
   const lines = ["```sh", ...Array.from({ length: 8 }, (_, i) => `cmd ${i + 1}`)];
   const out = render(lines.join("\n"), { streaming: true });
   assert.equal(
     out,
-    ["```sh", "cmd 1", "cmd 2", "cmd 3", "cmd 4", "```"].join("\n") +
+    ["```sh", "cmd 1", "cmd 2", "cmd 3", "```"].join("\n") +
       "\n\n… ctrl+o",
   );
   assert.ok(!out.includes("more"));
@@ -238,7 +346,7 @@ test("tilde fence with a backtick in its info string is still recognized", () =>
   const out = render(lines.join("\n"));
   assert.equal(
     out,
-    ["~~~py `info`", "t1", "t2", "t3", "t4", "~~~"].join("\n") +
+    ["~~~py `info`", "t1", "t2", "t3", "~~~"].join("\n") +
       "\n\n… 2 more, ctrl+o",
   );
   assert.ok(!out.includes("```"));
